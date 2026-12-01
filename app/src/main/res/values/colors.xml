@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dashme_deep_purple">#FF32134F</color>
+    <color name="dashme_royal_purple">#FF54247B</color>
+    <color name="dashme_gold">#FFD4AF65</color>
+    <color name="dashme_bg_light">#FFF8F6FA</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

@@ -1,0 +1,193 @@
+name: Android Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_notes_note:
+        description: 'Optional extra note for this release'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Test, Build, Sign & Publish Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate release signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required GitHub Actions secret: $var"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Configure all four repository secrets in Settings -> Secrets and variables -> Actions:"
+            echo "  - ANDROID_KEYSTORE_BASE64"
+            echo "  - ANDROID_KEYSTORE_PASSWORD"
+            echo "  - ANDROID_KEY_ALIAS"
+            echo "  - ANDROID_KEY_PASSWORD"
+            echo "Aborting release build to avoid producing an unsigned APK."
+            exit 1
+          fi
+
+      - name: Resolve version name
+        id: version
+        run: |
+          VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME="1.0.0"
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          else
+            TAG_NAME="v${VERSION_NAME}"
+          fi
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION_NAME}, tag=${TAG_NAME}"
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Run unit & Robolectric tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Decode release keystore to temporary runner storage
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
+          if [ ! -s "$RUNNER_TEMP/release-keystore.jks" ]; then
+            echo "::error::Decoded keystore file is empty."
+            exit 1
+          fi
+
+      - name: Build signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release-keystore.jks
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon \
+            -Pandroid.injected.signing.store.file="${{ runner.temp }}/release-keystore.jks" \
+            -Pandroid.injected.signing.store.password="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
+            -Pandroid.injected.signing.key.alias="${{ secrets.ANDROID_KEY_ALIAS }}" \
+            -Pandroid.injected.signing.key.password="${{ secrets.ANDROID_KEY_PASSWORD }}"
+
+      - name: Locate, verify signature, rename APK & compute checksum
+        id: package
+        run: |
+          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::Release APK was not produced."
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under ANDROID_HOME/build-tools."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$RAW_APK"
+
+          mkdir -p release-dist
+          APK_NAME="Dashme-Couture-Manager-v${{ steps.version.outputs.version_name }}-release.apk"
+          FINAL_APK="release-dist/${APK_NAME}"
+          cp "$RAW_APK" "$FINAL_APK"
+
+          SHA256=$(sha256sum "$FINAL_APK" | awk '{print $1}')
+          echo "${SHA256}  ${APK_NAME}" > "release-dist/${APK_NAME}.sha256"
+
+          SIZE_BYTES=$(stat -c%s "$FINAL_APK")
+          SIZE_MB=$(awk "BEGIN {printf \"%.2f MB\", $SIZE_BYTES / 1048576}")
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=${FINAL_APK}" >> "$GITHUB_OUTPUT"
+          echo "sha256_path=release-dist/${APK_NAME}.sha256" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "file_size=${SIZE_MB}" >> "$GITHUB_OUTPUT"
+
+      - name: Remove temporary keystore file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-keystore.jks"
+
+      - name: Upload signed APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dashme-Couture-Manager-v${{ steps.version.outputs.version_name }}-release-apk
+          path: |
+            ${{ steps.package.outputs.apk_path }}
+            ${{ steps.package.outputs.sha256_path }}
+          if-no-files-found: error
+
+      - name: Generate Release Notes
+        id: notes
+        run: |
+          cat <<'EOF' > release-dist/RELEASE_NOTES.md
+          # Dashme Couture Manager v${{ steps.version.outputs.version_name }}
+
+          **Create. Manage. Deliver.** — Offline-first native Android atelier management app for Nigerian fashion designers and bespoke tailoring studios.
+
+          ## Highlights
+          - **Customer Directory & Profiles:** Auto-numbered client records, duplicate phone check, local photo storage, call & WhatsApp quick intents, and safe archival.
+          - **Male & Female Measurement Books:** Full category templates (Blouse/Top, Corset, Skirt, Gown/Kaftan, Wrapper/Iro, Jumpsuit, Trouser, Senator, Agbada), custom fields, Inches/CM conversion, and timestamped fitting history.
+          - **Orders, Production & Finance:** Multi-garment orders, status workflow, instalments, overpayment guard, printable/shareable PDF receipts, and studio expenses.
+          - **Atelier Operations:** Apprentices & staff attendance/tasks, fabric inventory with low-stock alerts, fitting appointments with local reminders, analytics reports, PDF/CSV exports, PIN lock, and local AES-256 encrypted JSON backup & restore.
+          - **100% Offline Privacy:** Zero cloud dependency, zero `INTERNET` permission, all records stored locally on device.
+
+          ## Package Verification
+          - **File:** `${{ steps.package.outputs.apk_name }}`
+          - **Size:** `${{ steps.package.outputs.file_size }}`
+          - **SHA-256:** `${{ steps.package.outputs.sha256 }}`
+          - **Min Android Version:** Android 7.0 (API 24)
+
+          ## Installing on Your Android Phone (No PC Required)
+          1. Tap **`${{ steps.package.outputs.apk_name }}`** under **Assets** below to download it to your phone.
+          2. Open the downloaded `.apk` file from your browser Downloads or Files app.
+          3. If prompted, allow **"Install unknown apps"** for your browser or file manager.
+          4. Tap **Install** (or **Update** if upgrading from an earlier release) and open **Dashme Couture Manager**.
+          EOF
+          if [ -n "${{ inputs.release_notes_note }}" ]; then
+            printf "\n## Maintainer Note\n%s\n" "${{ inputs.release_notes_note }}" >> release-dist/RELEASE_NOTES.md
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: "Dashme Couture Manager — Android Release (${{ steps.version.outputs.tag_name }})"
+          body_path: release-dist/RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          files: |
+            ${{ steps.package.outputs.apk_path }}
+            ${{ steps.package.outputs.sha256_path }}

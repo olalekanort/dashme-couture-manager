@@ -1,0 +1,6 @@
+{
+  "name": "Dashme Couture Manager",
+  "description": "Offline-first Nigerian fashion designer and tailoring business manager with digital measurement book, garment order workflow, payments, receipts, inventory, staff attendance, appointments, expenses, reports, and encrypted JSON backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
